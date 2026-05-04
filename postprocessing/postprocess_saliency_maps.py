@@ -1,6 +1,6 @@
 import numpy as np
 import cv2
-import pydensecrf.densecrf as dcrf
+#import pydensecrf.densecrf as dcrf
 import os
 import argparse
 from sklearn.cluster import KMeans

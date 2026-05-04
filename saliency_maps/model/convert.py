@@ -122,17 +122,15 @@ import json
 if __name__ == "__main__":
     openclip_config = json.load(open("saliency_maps/model/config.json"))
     openclip_model, _ = create_model_from_pretrained('hf-hub:microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224')
-    pt_files = glob.glob(f"saliency_maps/model/*.pt")
+    pt_files = glob.glob(f"/mnt/d/dataset/biomedclip_finetuning_32/logs/2026_04_30-09_02_46-model_hf-hub:microsoft-BiomedCLIP-PubMedBERT_256-vit_base_patch16_224-lr_0.001-b_32-j_4-p_amp/checkpoints/epoch_32.pt")
     if pt_files:
-        # Load the first .pt file found
-        state_dict = torch.load(pt_files[0])
+        checkpoint = torch.load(pt_files[0], map_location="cpu")
+        # checkpoint = torch.load(pt_files[0], map_location="cpu", weights_only=False)
         print(f"Loaded model: {pt_files[0]}")
     else:
-        print("No .pt files found in the directory.")
-    for key in list(state_dict.keys()):
-        if(key.startswith("model.")):
-            state_dict[key.replace('model.', '')] = state_dict.pop(key)
-    openclip_model.load_state_dict(state_dict)
+        raise ValueError("No .pt files found")
+
+    state_dict = checkpoint["state_dict"]
     for i in openclip_model.state_dict().keys():
         print(i)
 
@@ -144,5 +142,5 @@ if __name__ == "__main__":
     model = AutoModel.from_pretrained("chuhac/BiomedCLIP-vit-bert-hf", trust_remote_code=True)
     processor = AutoProcessor.from_pretrained("chuhac/BiomedCLIP-vit-bert-hf", trust_remote_code=True)
     tokenizer = AutoTokenizer.from_pretrained("chuhac/BiomedCLIP-vit-bert-hf", trust_remote_code=True)
-    torch.save(state_dict, "saliency_maps/model/pytorch_model.bin")
+    torch.save(state_dict, "/mnt/d/dataset/biomedclip_finetuning_32/model/pytorch_model.bin")
     

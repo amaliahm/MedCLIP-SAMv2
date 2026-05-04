@@ -5,7 +5,7 @@ import torch
 import cv2
 import numpy as np
 from tqdm import tqdm
-from transformers import AutoModel, AutoProcessor, AutoTokenizer
+from transformers import AutoModel, AutoProcessor, AutoTokenizer, AutoConfig
 from scripts.clip_wrapper import ClipWrapper
 from scripts.plot import visualize_vandt_heatmap
 import matplotlib.pyplot as plt
@@ -14,6 +14,7 @@ import pandas as pd
 import itertools
 import torch
 import json
+import nibabel as nib
 import random
 import numpy as np
 from transformers import CLIPProcessor, CLIPModel, CLIPTokenizerFast
@@ -32,14 +33,44 @@ def calculate_dice_coefficient(mask1, mask2):
     return dice_coefficient
 
 # Function to evaluate a model on a sample image and calculate the Dice score
-def evaluate_on_sample(model, processor, tokenizer, text, image_paths, args):
+def evaluate_on_sample(model, processor, tokenizer, json_path, image_paths, args):
     dice_scores = []  # Store Dice scores for each image
-    for image_id in tqdm(image_paths):  # Iterate through images
+
+    gt_seg_dir = args.val_path.replace("images", "masks") 
+    for image_id in image_paths:  # Iterate through images
         try:
-            # Open and preprocess the image
-            image = Image.open(f"{args.val_path}/{image_id}").convert('RGB')
-        except:
+            # Load tumor image
+            nii = nib.load(f"{args.val_path}/{image_id}")
+            volume = nii.get_fdata()
+
+            # Select central slice
+            z = np.argmax(volume.mean(axis=(0, 1)))
+            img_slice = volume[:, :, z]
+
+            # Load Mask image
+            seg_id = image_id.replace("-t2f", "-seg")  
+            gt_nii = nib.load(f"{gt_seg_dir}/{seg_id}")
+            gt_volume = gt_nii.get_fdata()
+            gt_slice = (gt_volume[:, :, z] > 0).astype(np.uint8)
+
+            print(f"loaded: {image_id} | GT: {seg_id} | slice z={z}")
+            # normalize slice
+            img_slice = (img_slice - img_slice.min()) / (
+                img_slice.max() - img_slice.min() + 1e-8
+            )
+
+            img_slice = (img_slice * 255).astype(np.uint8)
+
+            # convert to PIL
+            image = Image.fromarray(img_slice).convert("RGB")
+        except Exception as e:
+            print(f"couldn't load pair {image_id}: {e}")
             continue
+            
+        with open(json_path) as json_file:
+            json_decoded = json.load(json_file)
+
+        text = json_decoded[image_id.split('-t2f')[0]]
         
         # Convert the image to tensor
         image_feat = processor(images=image, return_tensors="pt")['pixel_values'].to(args.device)
@@ -50,18 +81,14 @@ def evaluate_on_sample(model, processor, tokenizer, text, image_paths, args):
         # Generate a visual attention map using a custom method
         vmap = vision_heatmap_iba(text_ids, image_feat, model, args.vlayer, args.vbeta, args.vvar, ensemble=args.ensemble, progbar=False)
         
-        # Load the ground truth mask for comparison
-        gt_path = args.val_path.replace("images", "masks")
-        gt_mask = np.array(Image.open(f"{gt_path}/{image_id}").convert("L"))
-        
         # Resize the generated map to match the ground truth mask size
-        vmap_resized = cv2.resize(np.array(vmap), (gt_mask.shape[1], gt_mask.shape[0]))
+        vmap_resized = cv2.resize(np.array(vmap), (gt_slice.shape[1], gt_slice.shape[0]))
         
         # Threshold the map to create a binary mask
         cam_img = vmap_resized > 0.3
         
         # Calculate the Dice score
-        dice_score = calculate_dice_coefficient(gt_mask.astype(bool), cam_img.astype(bool))
+        dice_score = calculate_dice_coefficient(gt_slice.astype(bool), cam_img.astype(bool))
         dice_scores.append(dice_score)
     
     # Return the average Dice score
@@ -69,12 +96,12 @@ def evaluate_on_sample(model, processor, tokenizer, text, image_paths, args):
     return average_dice
 
 # Function to perform hyperparameter optimization
-def hyper_opt(model, processor, tokenizer, text, args):
+def hyper_opt(model, processor, tokenizer, args):
     print("Running Hyperparameter Optimization ...")
 
     # Define lists of possible hyperparameter values
-    vbeta_list = [0.1, 1.0, 2.0]
-    vvar_list = [0.1, 1.0, 2.0]
+    vbeta_list = [0.1, 0.5, 1.0, 1.5, 2.0]
+    vvar_list = [0.1, 0.5, 1.0, 1.5, 2.0]
     layers_list = [7, 8, 9]
 
     # Create all combinations of the hyperparameters
@@ -86,7 +113,7 @@ def hyper_opt(model, processor, tokenizer, text, args):
     results = []  # Store results of each combination
 
     # Iterate through each hyperparameter combination
-    for combo in hyperparameter_combinations:
+    for combo in tqdm(hyperparameter_combinations, desc="hyperparameter combinations"):
         vbeta, vvar, layer = combo
         args.vbeta = vbeta
         args.vvar = vvar
@@ -96,11 +123,11 @@ def hyper_opt(model, processor, tokenizer, text, args):
 
         print(f"Evaluating combination: vbeta={vbeta}, vvar={vvar}, layer={layer}")
 
-        # Run 3 random samples to get an average performance
-        for i in range(3):
+        # Run 5 random samples to get an average performance
+        for i in range(5):
             random.seed(i)
             sampled_images = random.sample(all_image_ids, 1)
-            avg_dice = evaluate_on_sample(model, processor, tokenizer, text, sampled_images, args)
+            avg_dice = evaluate_on_sample(model, processor, tokenizer, args.json_path, sampled_images, args)
             sample_dice_scores.append(avg_dice)
             print(f"  Sample {i+1}: Average Dice Score = {avg_dice}")
 
@@ -113,6 +140,7 @@ def hyper_opt(model, processor, tokenizer, text, args):
             'average_dice': mean_dice
         })
         print(f"Mean Dice Score for this combination: {mean_dice}\n")
+        
 
     # Convert results to a DataFrame for easy analysis
     results_df = pd.DataFrame(results)
@@ -133,11 +161,16 @@ def main(args):
     np.random.seed(args.seed)
     random.seed(args.seed)
 
-    print("Loading models ...")
+    print("Loading model ...")
     
     # Load the appropriate model based on the arguments
     if(args.model_name == "BiomedCLIP" and args.finetuned):
-        model = AutoModel.from_pretrained("./saliency_maps/model", trust_remote_code=True).to(args.device)
+        model_dir = "/mnt/d/dataset/biomedclip_finetuning/model"
+
+        config = AutoConfig.from_pretrained("chuhac/BiomedCLIP-vit-bert-hf", trust_remote_code=True)
+        model = AutoModel.from_pretrained(
+            model_dir, config=config, trust_remote_code=True, low_cpu_mem_usage=True, ignore_mismatched_sizes=True
+        ).to(args.device)
         processor = AutoProcessor.from_pretrained("chuhac/BiomedCLIP-vit-bert-hf", trust_remote_code=True)
         tokenizer = AutoTokenizer.from_pretrained("chuhac/BiomedCLIP-vit-bert-hf", trust_remote_code=True)
     elif(args.model_name == "BiomedCLIP" and not args.finetuned):
@@ -157,7 +190,7 @@ def main(args):
 
     # Perform hyperparameter optimization if required
     if(args.hyper_opt):
-        best_combo = hyper_opt(model, processor, tokenizer, text, args)
+        best_combo = hyper_opt(model, processor, tokenizer, args)
         args.vbeta = best_combo['vbeta']
         args.vvar = best_combo['vvar']
         args.vlayer = int(best_combo['vlayer'])
@@ -174,7 +207,22 @@ def main(args):
         if(image_id in os.listdir(args.output_path)):
             continue
         try:
-            image = Image.open(f"{args.input_path}/{image_id}").convert('RGB')
+            nii = nib.load(f"{args.input_path}/{image_id}")
+            volume = nii.get_fdata()
+
+            # Select central slice
+            z = np.argmax(volume.mean(axis=(0, 1)))
+            img_slice = volume[:, :, z]
+
+            # normalize slice
+            img_slice = (img_slice - img_slice.min()) / (
+                img_slice.max() - img_slice.min() + 1e-8
+            )
+
+            img_slice = (img_slice * 255).astype(np.uint8)
+
+            # convert to PIL
+            image = Image.fromarray(img_slice).convert("RGB")
         except:
             print(f"Unable to load image at {image_id}", flush=True)
             continue
@@ -184,7 +232,7 @@ def main(args):
             with open(args.json_path) as json_file:
                 json_decoded = json.load(json_file)
 
-            text = json_decoded[image_id]
+            text = json_decoded[image_id.split("-t2f")[0]]
 
         # Preprocess the image and tokenize the text
         image_feat = processor(images=image, return_tensors="pt")['pixel_values'].to(args.device)
@@ -193,10 +241,19 @@ def main(args):
         # Generate visual saliency map
         vmap = vision_heatmap_iba(text_ids, image_feat, model, args.vlayer, args.vbeta, args.vvar, ensemble=args.ensemble, progbar=False)
 
-        # Resize and save the saliency map
-        img = np.array(image)
-        vmap = cv2.resize(np.array(vmap), (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
-        cv2.imwrite(f"{args.output_path}/{image_id}", vmap * 255)
+        # Get original image dimensions
+        original_h, original_w = image.size[1], image.size[0] 
+
+        # Resize saliency map to match original image resolution
+        vmap_resized = cv2.resize(vmap, (original_w, original_h), interpolation=cv2.INTER_CUBIC)
+
+        # Better post-processing for nicer visualization
+        vmap_resized = (vmap_resized - vmap_resized.min()) / (vmap_resized.max() - vmap_resized.min() + 1e-8)
+        vmap_resized = cv2.GaussianBlur(vmap_resized, (5, 5), 0)
+
+        # Save
+        output_name = image_id.replace(".nii.gz", ".png")
+        cv2.imwrite(f"{args.output_path}/{output_name}", (vmap_resized * 255).astype(np.uint8))
 
 # Entry point for the script
 if __name__ == '__main__':
